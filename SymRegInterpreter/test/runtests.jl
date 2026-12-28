@@ -896,6 +896,65 @@ using Random
     end
 end
 
+@testset "interpret_point!" begin
+    unary(T, opc) = [create_var_instruction(T, 1), Instruction{T}(opc, UInt32(1), UInt32(0), T(opc == POWCONST ? 3 : 0))]
+    binary(T, opc) = [create_var_instruction(T, 1), create_var_instruction(T, 2), Instruction{T}(opc, UInt32(1), UInt32(2), zero(T))]
+    functions(T) = vcat([opc => unary(T, opc) for opc in unary_opcodes], [opc => binary(T, opc) for opc in binary_opcodes])
+    same(a, b) = isequal(a, b) || isapprox(a, b; rtol = 8eps(typeof(b)))
+
+    @testset "$T: the value of $opc is that of interpret_vec" for T in (Float32, Float64), (opc, c) in functions(T)
+        special = T[0, -0.0, 1, -1, 0.5, -2.5, 3, Inf, -Inf, NaN]
+        X = vcat([[a b] for a in special for b in special]..., 3 .* randn(MersenneTwister(1), T, 50, 2))
+        want = copy(interpret_vec(c, X, T[]))
+        @test all(same(interpret_point(c, X[i, :], T[]), want[i]) for i in axes(X, 1))
+    end
+
+    # p1*x1 + sin(x1*x2) / (p2 + x1*x2), with a shared x1*x2 and a scaled variable
+    shared = [create_scaledvar_instruction(Float64, 1, 1), create_var_instruction(Float64, 1), create_var_instruction(Float64, 2),
+              Instruction(MUL, 2, 3, 0.0), Instruction(SIN, 4, 0, 0.0), create_param_instruction(Float64, 2),
+              Instruction(ADD, 6, 4, 0.0), Instruction(DIV, 5, 7, 0.0), Instruction(ADD, 1, 8, 0.0)]
+    f(x, p) = p[1] * x[1] + sin(x[1] * x[2]) / (p[2] + x[1] * x[2])
+    x, p = [0.7, 1.3], [2.0, 0.4]
+
+    @testset "shared subexpressions, terminals and the tape" begin
+        tape = zeros(12)
+        @test interpret_point!(tape, shared, x, p) ≈ f(x, p)
+        @test tape[4] ≈ x[1] * x[2]
+        @test tape[9] ≈ f(x, p)
+        @test interpret_point(CodeModel(shared, 2), x, p) ≈ f(x, p)
+        @test interpret_point(Model(Float64, :((x, p) -> p[1] * x[1] + 2.5), 1), x, [2.0]) ≈ 3.9
+        @test_throws DimensionMismatch interpret_point!(zeros(8), shared, x, p)
+    end
+
+    @testset "duals as inputs, parameters or both" begin
+        dfdx, dfdp = ForwardDiff.gradient(x -> f(x, p), x), ForwardDiff.gradient(p -> f(x, p), p)
+        @test ForwardDiff.gradient(x -> interpret_point(shared, x, p), x) ≈ dfdx
+        @test ForwardDiff.gradient(p -> interpret_point(shared, x, p), p) ≈ dfdp
+        @test ForwardDiff.gradient(q -> interpret_point(shared, q[1:2], q[3:4]), [x; p]) ≈ [dfdx; dfdp]
+        @test ForwardDiff.hessian(x -> interpret_point(shared, x, p), x) ≈ ForwardDiff.hessian(x -> f(x, p), x)
+    end
+
+    @testset "the derivative of $opc is that of interpret_jac!" for (opc, c) in functions(Float64)
+        for x in ([0.3, 0.8], [0.9, 1.7])
+            jacx = zeros(1, 2)
+            interpret_jac!(zeros(1), nothing, jacx, c, reshape(x, 1, 2), Float64[])
+            @test ForwardDiff.gradient(x -> interpret_point(c, x, Float64[]), x) ≈ vec(jacx)
+        end
+    end
+
+    @testset "number types and allocations" begin
+        single = [Instruction{Float32}(i.opcode, i.arg1idx, i.arg2idx, Float32(i.val)) for i in shared]
+        @test interpret_point(single, Float32.(x), Float32.(p)) isa Float32
+        @test interpret_point(single, x, p) === interpret_point(shared, x, p)
+        for T in (Float32, Float64, ForwardDiff.Dual{Nothing,Float32,4})
+            tape, xt, pt = zeros(T, length(single)), T.(x), T.(p)
+            interpret_point!(tape, single, xt, pt)
+            @test (@allocated interpret_point!(tape, single, xt, pt)) == 0
+        end
+    end
+end
+
+
 @testset "print_program: precedence of powers" begin
     using SymRegInterpreter: print_program
     I = Instruction{Float64}

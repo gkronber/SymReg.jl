@@ -14,6 +14,7 @@
                 interpret_vec(model, X, p)
                 interpret_grad!(similar(p), model, X, p)
                 interpret_jac(model, X, p)
+                interpret_point(model, X[1, :], p)
                 with_fit_buffer_cache() do
                     interpret_vec(model, X, p)
                     interpret_grad!(similar(p), model, X, p)

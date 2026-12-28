@@ -16,7 +16,8 @@ using Printf
 import NaNMath: NaNMath
 
 export Model, ExprModel, CodeModel, n_param,
-    interpret, interpret_vec, interpret_vec!, interpret_grad!, interpret_jac, interpret_jac!
+    interpret, interpret_vec, interpret_vec!, interpret_grad!, interpret_jac, interpret_jac!,
+    interpret_point, interpret_point!
 
 public Instruction, Opcode,
     STOP, ADD, SUB, MUL, DIV, INV, LOG, LOG10, LOGABS, EXP, POW, POWCONST, POWABS,
