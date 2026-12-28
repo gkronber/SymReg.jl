@@ -50,4 +50,10 @@ for nrow in (1024, 4096, 16384), T in [Float32, Float64]
     SUITE["jacobian"]["pow-log-exp - $T - $nrow"] = @benchmarkable with_fit_buffer_cache() do; SymRegInterpreter.interpret_jac!($vec, $jac, nothing, $codet, $X, $p) end
 end
 
+# One input at a time, as in the right-hand side of a differential equation.
+let m = Model(Float64, :((x, p) -> p[1] * x[1] + sin(p[2] * x[2]) / (p[3] + x[1] * x[1])), 3)
+    c, x, p, tape = code(m), rand(2), rand(3), zeros(length(code(m)))
+    SUITE["interpret"]["single input - Float64"] = @benchmarkable interpret_point!($tape, $c, $x, $p)
+end
+
 SUITE

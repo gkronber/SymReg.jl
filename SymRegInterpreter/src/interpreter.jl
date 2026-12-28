@@ -6,6 +6,7 @@
 #   interpret_vec!(vec, code, x, p; batchsize)
 #   interpret_grad!(grad, code, x, p; batchsize)
 #   interpret_jac!(vec, jacp, jacx, code, x, p; batchsize)
+#   interpret_point!(tape, code, x, p)     -> the output at a single input vector `x`
 # Convenience wrappers that return a freshly drawn cached buffer:
 #   interpret(code, x, p; batchsize)       -> scalar sum of the model output
 #   interpret_vec(code, x, p; batchsize)   -> vector output
@@ -607,6 +608,102 @@ function _step_backwards!(instr, jacp, grad, jacx, taper, tapediffs, tmp, x::Abs
     nothing
 end
 
+############################################
+# A single input
+############################################
+
+"""
+    interpret_point!(tape, code::Vector{Instruction}, x::AbstractVector, p::AbstractVector)
+    interpret_point!(tape, m::Model, x::AbstractVector, p::AbstractVector)
+
+The model output `f(x, p)` at a single input `x`, the vector of the input
+variables.  `tape` is a vector of at least `length(code)` elements; it receives the
+value of every instruction, so the other outputs of a program with several of them
+can be read from it.
+
+For one input this is faster than [`interpret_vec!`](@ref), which is made for many
+rows.  Unlike there `x` may have any number type, in particular ForwardDiff duals,
+e.g. for the right-hand side of a differential equation that is differentiated
+through its solver.  The elements of `tape` must be able to hold the results, usually
+`promote_type(eltype(x), eltype(p))`.
+"""
+function interpret_point!(tape::AbstractVector, code::Vector{<:Instruction}, x::AbstractVector, p::AbstractVector)
+    length(tape) >= length(code) ||
+        throw(DimensionMismatch("the tape has $(length(tape)) elements for $(length(code)) instructions"))
+    for (i, instr) in enumerate(code)
+        opc = instr.opcode
+        deg = degree(opc)
+        tape[i] = if deg == 0
+            _point_terminal(eltype(tape), instr, x, p)
+        elseif opc == POWCONST
+            NaNMath.pow(tape[instr.arg1idx], instr.val)
+        elseif deg == 1
+            _point_unary(opc, tape[instr.arg1idx])
+        else
+            _point_binary(opc, tape[instr.arg1idx], tape[instr.arg2idx])
+        end
+    end
+    tape[length(code)]
+end
+
+interpret_point!(tape::AbstractVector, m::Model, x::AbstractVector, p::AbstractVector) =
+    interpret_point!(tape, code(m), x, p)
+
+"""
+    interpret_point(code::Vector{Instruction}, x::AbstractVector, p::AbstractVector)
+    interpret_point(m::Model, x::AbstractVector, p::AbstractVector)
+
+[`interpret_point!`](@ref) with a new tape.
+"""
+interpret_point(code::Vector{Instruction{T}}, x::AbstractVector, p::AbstractVector) where {T} =
+    interpret_point!(Vector{promote_type(T, eltype(x), eltype(p))}(undef, length(code)), code, x, p)
+
+interpret_point(m::Model, x::AbstractVector, p::AbstractVector) = interpret_point(code(m), x, p)
+
+@inline function _point_terminal(::Type{TD}, instr, x, p)::TD where {TD}
+    opc = instr.opcode
+    if     opc == VAR       x[instr.arg1idx]
+    elseif opc == SCALEDVAR p[instr.arg2idx] * x[instr.arg1idx]
+    elseif opc == PARAM     p[instr.arg1idx]
+    elseif opc == CONSTANT  instr.val
+    else throw(ArgumentError("Unsupported opcode $opc"))
+    end
+end
+
+@inline function _point_unary(opc::Opcode, a)
+    if     opc == LOG     _log_or_nan(a)
+    elseif opc == LOG10   _log10_or_nan(a)
+    elseif opc == LOGABS  _logabs_or_nan(a)
+    elseif opc == EXP     _exp(a)
+    elseif opc == ABS     abs(a)
+    elseif opc == NEG;    -a       # without the `;` this is `NEG - a`
+    elseif opc == INV     inv(a)
+    elseif opc == SIGN    sign(a)
+    elseif opc == SQR     a * a
+    elseif opc == SQRT    NaNMath.sqrt(a)
+    elseif opc == SQRTABS NaNMath.sqrt(abs(a))
+    elseif opc == SIN     NaNMath.sin(a)
+    elseif opc == SINH    NaNMath.sinh(a)
+    elseif opc == COS     NaNMath.cos(a)
+    elseif opc == COSH    NaNMath.cosh(a)
+    elseif opc == ASIN    NaNMath.asin(a)
+    elseif opc == TAN     NaNMath.tan(a)
+    elseif opc == TANH    NaNMath.tanh(a)
+    else throw(ArgumentError("Unsupported opcode $opc"))
+    end
+end
+
+@inline function _point_binary(opc::Opcode, a, b)
+    if     opc == ADD    a + b
+    elseif opc == SUB    a - b
+    elseif opc == MUL    a * b
+    elseif opc == DIV    a / b
+    elseif opc == POW    _pow(a, b)
+    elseif opc == POWABS _powabs(a, b)
+    else throw(ArgumentError("Unsupported opcode $opc"))
+    end
+end
+
 # ---------------------------------------------------------------------------
 # Vector kernels (primal + reverse)
 # ---------------------------------------------------------------------------
@@ -622,13 +719,13 @@ function _vec_exp!(res::AbstractVector{T}, arg::AbstractVector{T}, ::AbstractVec
     for i in eachindex(res) @inbounds res[i] = _exp(arg[i]) end; nothing
 end
 function _vec_log!(res::AbstractVector{T}, arg::AbstractVector{T}, ::AbstractVector{T}) where T<:Real
-    for i in eachindex(res) @inbounds res[i] = arg[i] < zero(T) ? T(NaN) : _log(arg[i]) end; nothing
+    for i in eachindex(res) @inbounds res[i] = _log_or_nan(arg[i]) end; nothing
 end
 function _vec_log10!(res::AbstractVector{T}, arg::AbstractVector{T}, ::AbstractVector{T}) where T<:Real
-    for i in eachindex(res) @inbounds res[i] = arg[i] < zero(T) ? T(NaN) : _log(arg[i]) * T(1.0/log(10.0)) end; nothing
+    for i in eachindex(res) @inbounds res[i] = _log10_or_nan(arg[i]) end; nothing
 end
 function _vec_logabs!(res::AbstractVector{T}, arg::AbstractVector{T}, ::AbstractVector{T}) where T<:Real
-    for i in eachindex(res) @inbounds res[i] = arg[i] == zero(T) ? T(NaN) : _log(abs(arg[i])) end; nothing
+    for i in eachindex(res) @inbounds res[i] = _logabs_or_nan(arg[i]) end; nothing
 end
 function _vec_sqr!(res::AbstractVector{T}, arg::AbstractVector{T}, ::AbstractVector{T}) where T<:Real
     for i in eachindex(res) @inbounds res[i] = arg[i] * arg[i] end; nothing
@@ -674,6 +771,11 @@ end
 @inline _log(x::Float32) = ccall("llvm.log.f32", llvmcall, Float32, (Float32,), x)
 @inline _log(x::Float64) = ccall("llvm.log.f64", llvmcall, Float64, (Float64,), x)
 @inline _log(x) = log(x)
+
+# The logarithms of the opcodes, shared by the kernels and `interpret_point!`.
+@inline _log_or_nan(x::T) where {T} = x < zero(T) ? T(NaN) : _log(x)
+@inline _log10_or_nan(x::T) where {T} = x < zero(T) ? T(NaN) : _log(x) * T(1.0/log(10.0))
+@inline _logabs_or_nan(x::T) where {T} = x == zero(T) ? T(NaN) : _log(abs(x))
 
 # |x|^y
 @inline _powabs(x::T, y::T) where {T<:Union{Float32,Float64}} = _llvm_pow(abs(x), y)
